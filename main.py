@@ -144,8 +144,13 @@ def solve(case):
         if s>=THRESH and len(out)<10:
             out.append(e['id'])
     if not out: return []
-    # relation expansion: include endpoint entities of relation events
     byid={e['id']:e for e in events}
+    # relational-intent gate: drop relation-typed events unless query signals relational interest
+    REL=re.compile(r'\b(dependen|depend|dependency|graph|failure|fail|connect|link|relat|interact|affect|impact|cascade|breaks?|down)\b')
+    if not REL.search(qraw):
+        out=[oid for oid in out if ((byid.get(oid) or {}).get('attributes') or {}).get('type')!='relation']
+        if not out: return []
+    # relation expansion: include endpoint entities of relation events
     extra=[]
     for oid in list(out):
         e=byid.get(oid)
