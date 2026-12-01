@@ -202,7 +202,14 @@ def score_event(e, query):
 def fuzzy_match(qt, it):
 	if len(qt) < 2 or len(it) < 2 or qt[:2] != it[:2]:
 		return False
-	return damerau(qt, it) <= 1
+	if damerau(qt, it) > 1:
+		return False
+	if len(qt) != len(it):
+		return True
+	diffs = [i for i in range(len(qt)) if qt[i] != it[i]]
+	if len(diffs) == 1:
+		return False
+	return True
 
 
 def query_lanes(query):
