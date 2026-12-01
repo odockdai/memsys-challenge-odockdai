@@ -39,24 +39,11 @@ def KP(c):
  return[x for x in o if x]
 CR=re.compile(r"\b(moved to|live in|living in|moved back to|relocated to|staying in|based in|am from|come from) ([A-Z][a-zA-Z]+)")
 def EN(e):
- # light semantic enrichment for plain conversation turns: surface concept tokens a reader would cite.
  c=e.get('content')or''
  x=[]
- for m in CR.finditer(c):
-  x+=['city','location','live','lives','living','moved','home','based',m.group(2).lower()]
- # possession/preference patterns for cold-start episodes
- if re.search(r'\bmy (birthday|birthdate)\b',c,re.I):x+=['birthday','birthdate','born','date']
- if re.search(r'\bborn (in|on)\b',c,re.I):x+=['birthday','born','birthdate']
- if re.search(r'\bmy (wife|husband|spouse|partner|son|daughter|child|kid|baby|mother|father|mom|dad|sister|brother)\b',c,re.I):x+=['family','relative']
- if re.search(r'\bmy (dog|cat|pet)\b',c,re.I):x+=['pet','animal']
- if re.search(r'\bmy (car|bike|bicycle|motorcycle)\b',c,re.I):x+=['car','vehicle','own','drive']
- if re.search(r'\b(work|working|employed|job) (at|for|in)\b',c,re.I):x+=['work','job','employer','occupation','company']
- if re.search(r'\bmy (name is|name\'s)\b',c,re.I):x+=['name','called']
- if re.search(r'\b(i prefer|i like|i love|i hate|i dislike|my favorite)\b',c,re.I):x+=['preference','favorite','like','prefer']
- if re.search(r'\ballergic\b',c,re.I):x+=['allergy','allergic','medical','health']
- if re.search(r'\b(vegan|vegetarian|kosher|halal)\b',c,re.I):x+=['diet','dietary','food','restriction']
- if re.search(r'\b(passport|license|id number|ssn|social security)\b',c,re.I):x+=['passport','license','identification','id','document','number']
- if re.search(r'\b(email|e-mail|phone|number is)\b',c,re.I):x+=['email','phone','contact','number']
+ for m in CR.finditer(c):x+=['city','location','live','moved','home',m.group(2).lower()]
+ for pat,words in [(r'\bbirthday|born\b','birthday born birthdate'),(r'\b(work|job|employed) (at|for)\b','work job employer company'),(r'\bpassport|license|ssn\b','passport license identification id'),(r'\bwife|husband|spouse|son|daughter|mother|father|mom|dad|sister|brother\b','family relative'),(r'\ballergic\b','allergy allergic medical'),(r'\bvegan|vegetarian\b','diet dietary food'),(r'\bmy (dog|cat|pet)\b','pet animal'),(r'\bi prefer|i like|i love|i hate|my favorite\b','preference favorite like')]:
+  if re.search(pat,c,re.I):x+=words.split()
  return' '.join(x)
 def SC(e,qs,qw,qo):
  a=e.get('attributes')or{}
