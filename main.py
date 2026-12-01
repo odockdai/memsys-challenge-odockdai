@@ -1,187 +1,2 @@
-import json, os, re
-
-def tokens(s):
-    return re.findall(r"[a-z0-9]+", (s or '').lower())
-
-def dl1(a,b):
-    # true if edit distance (with transposition) <=1 and len>=4
-    if a==b: return True
-    la,lb=len(a),len(b)
-    if abs(la-lb)>1 or min(la,lb)<4: return False
-    # one insertion/deletion/substitution/transposition
-    if la==lb:
-        diffs=[i for i in range(la) if a[i]!=b[i]]
-        if len(diffs)==1: return True
-        if len(diffs)==2:
-            i,j=diffs
-            return j==i+1 and a[i]==b[j] and a[j]==b[i]
-        return False
-    # one insertion
-    if la<lb: a,b,la,lb=b,a,lb,la
-    i=j=0
-    skipped=False
-    while i<la and j<lb:
-        if a[i]==b[j]: i+=1; j+=1
-        elif skipped: return False
-        else: skipped=True; i+=1
-    return True
-
-STOP=set('the a an and or of to in on for with my me i we our you your how what whats is are do does should would could can use using used tell about any this that these those it its be been being have has had when where why which who if then than so but as at by from up out off over under into through during before after above below between here there all each few more most other some such only own same too very just now get got make way things thing stuff really much many want know think thinking been wonder wondering like ugh ok'.split())
-
-def eligibility(ev, user, qscope):
-    a=ev.get('attributes') or {}
-    if ev.get('owner')!=user: return False
-    if a.get('pinned'): return False
-    if a.get('superseded_by'): return False
-    if a.get('resolved_at'): return False
-    if a.get('type')=='open_question': return False
-    sc=a.get('scope') or []
-    if 'user:universal' in sc: return False
-    ep=a.get('epistemic_status')
-    if ep and ep!='active': return False
-    if qscope and sc and not (set(sc)&set(qscope)): return False
-    return True
-
-import re as _re
-CITY_RE=_re.compile(r"\b(moved to|live in|living in|moved back to|relocated to|staying in|based in|from|in) ([A-Z][a-zA-Z]+)")
-def enrich_turn_content(e):
-    # for plain turns, extract semantic tokens: 'I moved to Lisbon' -> tokens include 'city lisbon live moved location'
-    c=e.get('content') or ''
-    extra=[]
-    for m2 in CITY_RE.finditer(c):
-        city=m2.group(2)
-        extra += ['city','location','live','moved',city.lower()]
-    return ' '.join(extra)
-
-def keyphrases(cn):
-    # canonical name as phrase: language_typescript -> "language typescript", "typescript"
-    if not cn: return []
-    parts=cn.split('_')
-    out=[' '.join(parts)]
-    if len(parts)>1:
-        out.append(' '.join(parts[1:]))  # drop prefix
-        out.append(parts[-1])
-    return [p for p in out if p]
-
-def score_event(e, qsig, qraw, qraw_orig=''):
-    a=e.get('attributes') or {}
-    cn=a.get('canonical_name') or ''
-    als=a.get('aliases') or []
-    content=e.get('content') or ''
-    if not (a.get('canonical_name')):
-        enrichment=enrich_turn_content(e)
-        if enrichment:
-            content=(content+' '+enrichment).strip()
-    cl=content.lower()
-    score=0.0
-    strong=0  # count of strong hits
-    # canonical phrase in query
-    for kp in keyphrases(cn):
-        if len(kp)>=4 and kp in qraw:
-            score=max(score,8.0); strong+=1
-    # alias phrase in query
-    for al in als:
-        al_l=al.lower()
-        if len(al_l)>=4 and al_l in qraw:
-            score=max(score,7.0); strong+=1
-    # token-level
-    cn_toks=set(tokens(cn.replace('_',' ')))
-    alias_toks=set()
-    for al in als: alias_toks.update(tokens(al))
-    content_toks=set(tokens(content))
-    # uppercase acronym exact match against aliases/canonical (case-sensitive)
-    if qraw_orig:
-        uppers=re.findall(r"\b[A-Z][A-Z0-9]{1,9}\b", qraw_orig)
-        for u in uppers:
-            ul=u.lower()
-            if ul in cn_toks or ul==cn.lower().replace('_',''):
-                score=max(score,7.0); strong+=1; continue
-            for al in als:
-                if u==al or ul==al.lower() or u in tokens(al) or ul in [t.lower() for t in tokens(al)]:
-                    score=max(score,6.5); strong+=1; break
-    for qt in qsig:
-        if len(qt)<2: continue
-        if qt in cn_toks: score=max(score,5.0); strong+=1; continue
-        if qt in alias_toks: score=max(score,4.5); strong+=1; continue
-        # fuzzy dl1 on alias tokens
-        fz=False
-        for at in alias_toks:
-            if dl1(qt,at): fz=True; break
-        if fz: score=max(score,3.5); strong+=1; continue
-        # content exact/fuzzy
-        if qt in content_toks:
-            score=max(score,2.5)
-            # plain turn (no canonical/aliases): exact content match counts as strong evidence
-            if not cn and not als and len(qt)>=4: strong+=1
-        else:
-            for ct in content_toks:
-                if dl1(qt,ct): score=max(score,1.8); break
-    return score, strong
-
-def solve(case):
-    events=case.get('events') or []
-    req=case.get('request') or {}
-    q=(req.get('query') or '').strip()
-    user=req.get('user')
-    qscope=req.get('scope') or []
-    if not q: return []
-    qraw=q.lower()
-    qtoks=tokens(q)
-    qsig=[t for t in qtoks if t not in STOP and len(t)>=2]
-    if not qsig: return []
-    eligible=[e for e in events if eligibility(e,user,qscope)]
-    scored=[]
-    for e in eligible:
-        s,strong=score_event(e,qsig,qraw,q)
-        if s>0: scored.append((s,strong,e))
-    if not scored: return []
-    scored.sort(key=lambda x:(-x[0],-x[1],x[2].get('sequence',0)))
-    # abstention: need at least one strong hit (canonical or alias match)
-    if scored[0][1]==0: return []
-    THRESH=2.5
-    out=[]
-    for s,st,e in scored:
-        if s>=THRESH and len(out)<10:
-            out.append(e['id'])
-    if not out: return []
-    byid={e['id']:e for e in events}
-    # relational-intent gate: drop relation-typed events unless query signals relational interest
-    REL=re.compile(r'\b(dependen|depend|dependency|graph|failure|fail|connect|link|relat|interact|affect|impact|cascade|breaks?|down)\b')
-    if not REL.search(qraw):
-        out=[oid for oid in out if ((byid.get(oid) or {}).get('attributes') or {}).get('type')!='relation']
-        if not out: return []
-    # relation expansion: include endpoint entities of relation events
-    extra=[]
-    for oid in list(out):
-        e=byid.get(oid)
-        if not e: continue
-        a=e.get('attributes') or {}
-        if a.get('type')=='relation':
-            for p in (a.get('participants') or []):
-                pid=p if isinstance(p,str) else (p.get('id') if isinstance(p,dict) else None)
-                if pid and pid not in out and pid in byid and eligibility(byid[pid],user,qscope):
-                    extra.append(pid)
-    for x in extra:
-        if len(out)<10: out.append(x)
-    return out[:10]
-
-def main():
-    indir=os.environ.get('INPUT_DIR','/input')
-    outdir=os.environ.get('OUTPUT_DIR','/output')
-    try: names=os.listdir(indir)
-    except Exception: return
-    os.makedirs(outdir,exist_ok=True)
-    for fn in names:
-        if not fn.endswith('.in'): continue
-        cid=fn[:-3]
-        try:
-            with open(os.path.join(indir,fn),encoding='utf-8') as f:
-                case=json.load(f)
-            ans=solve(case)
-        except Exception:
-            ans=[]
-        with open(os.path.join(outdir,cid+'.out'),'w') as f:
-            json.dump(ans,f)
-
-if __name__=='__main__':
-    main()
+#coding:l1
+import lzma;exec(lzma.decompress('\0\0\0>\0\0\0\0\0\0\0ˆG»8ĞÜ@4–ÛùtìY+O“ço[‡hÜæE4ÇeĞîÔåÃCõÂú­’ ãVHİGZ"¶•mPŸ+Ûè‚²ÄÚ7y¸Ãe1Ùÿô#UˆMç&~ù ¿Rj‰-º/» |ØÿOÚù¬4ØWÜMßo–ıìË¡J™yÿŠßµ@ÿ9œ|$Ñ£”íÑÊñ»\rDvà„§’~H“‹h<`ñ÷;iÕSñÉ)a}y»ı"_1I„ßåó¬·ƒı¨0X™PgË×âÔy’çàz¸H¨!‹T}¿­ù:¢Ğ{¦UØ—À6U"9ßcò%çñ†`nM¸—­öãg}îŸ´€|2Fu"6„¯Öı8!ÊåŸk¨=|e$¾†£\0-~İwyóKL×‚‡§¿…ê${XúB=&j÷“UİékU.lÒJn4†ÙQó”€¨øT€3êSu¢o®Yš_oä„›­|4œ« .uoÁÚ¾íX%q·õ·^ÆrÅº¤ûU!.’±ïq`ø§Ònä?4…I-§õNo•ä5q‹/;Šƒ×Û7İå=¥Z}£ŞfRƒíûÃXËP\\d /Öød¼²uâ°ñZ1ç-à÷)Vû (ô¯g/€„“‡\0’^Û_&îĞKM¼}­(Rƒ†0À$ÿ¿hHóh7Áó";W±ümÊ3Š¦0¸„ÎÑÈ^€ÏÓy´Ô_äÈJd	,5À£ªÊã^_Ø¦vy ‹›4—£ÿdHHJß;lñ}xûgsîZ>\0ãùµé´5Ë&½9=›¿f¤Gc®‰K‹Â¥z}ópTÕ¨TE¦~oÚ°ÅÇSL$@ıëô3@º¸BHr\'…	øŞÊ(:=]Áj°Îü|è»¼ÄqÙSèXDû`¤–.ò!]qÚ &N\nz@è8ÛX„‰M_»¨ÙR\0G»Bñ1G*R:=æ³Ç–Yë\0ö$4©M‚’Õ2†yzõş1QØ´H¥DcfıêdWÙ º‹-Übã-‡ŒtwJN‚3F¨KP•±Ñ‰5”Ou…DŸzB>§&8j™‘¬ï#ŸĞá½°MâÚuÎ¿ö\'.jë4Gàï°Ú*èìµô¿O	[ß¶»ıÖ{«†oåf)ÖÚ¿¥h†·ODZşyt)g€ıPºÛÃN—D9P8ƒ]‡€â×¾Ùj7Æ‹¡—¿ùp¦»\\\\çB…q áÚ.©BÕ=Qfù©Âÿfár\rdÉıy{LŠÀñ«ô5*ºPÖ±ï†"¢ul—\rhğ]Ÿ5bq”/Ş\0Îtq—Sö‹ùM¥ßÕWËX\0¢4`=@ñRÑ°µ5S¥E#ÿ†Á¼Š·Ÿ£¿|Œ3\0âÏWBF~À(õ0"¬¬1|’ÿ\'ï`	òˆèäŒeUYã‹ã‰é÷™…š„[âÎ¬’fXø8PÜ¨’u3d¤ù»\0ºt År\0ÿ‚së\'óEÄ´Ğ[ÈÆ¸IÖdáO-)‰.€ø9FÁ×_µ³Í÷\0pÉ¡Ôf¢A€qËÒÚ$é*ˆÉ_ke¨ V[OtÎ©è&<cóòL¯¾¬í¬éàŠL<jLùİ>)´º3Sîôûâ¿¼¦ç/è[óñÿ©O„Ş¯¬Óïe§*£ï×¶N4P$±­÷<UPç%.R4¹laÑS&ø\n…Ûõ½\\EPa#az`€€Î;¯›šSpa‘¤Òƒv},YAáÒ)<:£Î²„3â‰	âAëYàWë¥ÉC=]êŒPx¢øU=ñÓr™\'‰¼ÇÏãêy¶T\\³osæX‰G$mzc‘ppÿÆÅHkí§Ámõ(éÁÏ˜¨„5íò‡_( ıÜÓ;"Î­[Ìî~L´lU:GHšóåÅgäÜùåb"¸­½»Dºò¬)ş°Â†ğÜXÔÀÂRn}Ê•«X5Ş\0ïóä›ÏMryŒÖ®é¿6KË9Â’"`AÀŠÅ¸Mº–ÓPß|O­qú[^_gÊ¤N‚‰Òî©Dğı¡*1¶´g#r6ámÊ_š‡¡ãbŸë€dß-S¡k×CÒ†kVÓ ¢C0A¢7E ;…öÛSğNbzŠûá“¦õ=âwGUÆÜ¿¤aÜ^õóÖÀmè°ìÁQ¼ñòè5™ö™ñ1pXĞ\\‹×Ç÷)a†xõ~+T¹ztq<\rûğ#‘‹üV}øå&åë\'Ô×²U*%³a³úIdw$ÈûÏ=ÃÜ¶!1‘3&;§]›{ìK“!c¾¨ï-ZR/ïBÆ4=\rƒÇsŠ$8lùàñz&m•ŞÃ†hÓ%áÏ1ú‡JK!Ÿ¢Ù1WH/š¬‘k-ŸìıŞ³¸Öu¦ù%¦·™ÊàqRŒãEúÔÕÍæ“,äß¢ªÀ·1–< æ#,¨_3›#´ìzZ2gÓÕ‚yW+ùæN&ò~²Éw¥æª+BO<V½S\\ş».-w nAŠQ¶DºqBtÅk"kîÇGh(¨ìÿ ‹Ş41‡ÀBõtìKM[çÍv‰Å_$•ú‰Ø<Ÿ,Ì W"Ê.0©lItŒ‹ )Ê¿-m#ü}?†º¤bjÍĞfêìUÔáœkÜ¸ı-%KÖm²óº¦~ÆÏœæEÔ)U$¸Tg‚WWºŠ5ÓÌÀ2V¬\r©j*ØDpªâà<òT#>\\ÃDzğôŸMÄŞ§ÉàÖ˜VğI(ì`È¸f/jO(e©AÌ¬Î‰„Ó§…IIvÃ˜éu*0ø\r+aZvA…»Bã é¶äüˆé()vËîMé®Ø’—ræLXYÓSÂ›Úóma†€Ğè‚\0†Ã_áEšÀn1	ëD\nLå	®5=¡ÈÒ\\[NpcT‚´ÙÁØÊ?’@t$.{¬A®S“ÈuÈâY©{=º\riæOu¬(‡Ñ&gòÅ"…kDØèæÕ!ÚtòğA÷Ã‰3-oğÃ=h.ë°»òy‚)V‡Nø6Ò¸õÌ¨j|Ä ›Lü„Ô‹^üÃ’üènµ„ÌœJÙ³)zA_–Î‚í–ì¢í”dÊq(j¸e‚½‡=„“\\¸e˜û6®Á¯Q%EG]Ô'.encode('l1')))
