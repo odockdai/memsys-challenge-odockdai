@@ -252,8 +252,8 @@ def index_of(e):
 def score_event(e, query):
 	canon, alias = index_of(e)
 	total = 0
-	q3 = [t.strip("?!.,;:") for t in re.sub(r"'s\b", "", query.lower()).replace("'", "").split() if t.strip("?!.,;:")]
-	for qt in [t for t in re.findall(r"[a-z0-9]+", query.lower()) if t not in STOP_LUCENE]:
+	q3 = [t.strip("?!.,;:") for t in re.sub(r"'s\b", "", query.lower()).replace("'", "").split() if t.strip("?!.,;:") and not t.strip("?!.,;:").isdigit()]
+	for qt in [t for t in re.findall(r"[a-z0-9]+", query.lower()) if t not in STOP_LUCENE and not t.isdigit()]:
 		total += max([14 if qt == tt else 9.8 if fuzzy_match(qt, tt) else 0 for tt in canon], default=0)
 	for qt in q3:
 		total += max([5 if qt == tt else 3.5 if fuzzy_match(qt, tt) else 0 for tt in alias], default=0)
@@ -268,7 +268,7 @@ def query_lanes(query):
 	ct = []
 	seen = set()
 	qt = []
-	for t in [t.strip("?!.,;:") for t in re.sub(r"'s\b", "", query.lower()).replace("'", "").split() if t.strip("?!.,;:")]:
+	for t in [t.strip("?!.,;:") for t in re.sub(r"'s\b", "", query.lower()).replace("'", "").split() if t.strip("?!.,;:") and not t.strip("?!.,;:").isdigit()]:
 		if t in GENERIC_STOP or t in seen:
 			continue
 		seen.add(t)
