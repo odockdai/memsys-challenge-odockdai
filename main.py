@@ -312,6 +312,312 @@ def cold_start_hit(e, query):
 
 
 # ---------------------------------------------------------------------------
+# content lane — weak, gated bm25-ish evidence from event content text.
+# all constants live here so experiments can sweep them.
+# ---------------------------------------------------------------------------
+
+CONTENT_CFG = {
+    # per distinct query-term hit in content
+    "term_pts": float(os.environ.get("CS_TERM_PTS", "1.5")),
+    # score needed for a content hit to count as evidence
+    "min_score": float(os.environ.get("CS_MIN_SCORE", "3.0")),
+    # a query term must be at least this long to be content-bearing
+    "term_min_len": int(os.environ.get("CS_TERM_MIN_LEN", "4")),
+    # distinctive single-hit: disabled by default (too noisy — generic len-6+
+    # words like 'service'/'pipeline'/'chapter' false-positive constantly)
+    "distinctive_len": int(os.environ.get("CS_DISTINCTIVE_LEN", "99")),
+    "distinctive_pts": float(os.environ.get("CS_DISTINCTIVE_PTS", "3.0")),
+    # a term appearing in more than this many events' content is generic noise
+    "idf_max": int(os.environ.get("CS_IDF_MAX", "3")),
+    # salient short tokens (len<4) that match a multi-word alias piece
+    # exactly (e.g. 'amp' in 'tube amp') contribute this much each
+    "short_piece_pts": float(os.environ.get("CS_SHORT_PIECE_PTS", "2.0")),
+    # a len<4 token matching an alias piece may only score if it also
+    # appears in the event content (stems ok, len>=3)
+    "short_needs_content": os.environ.get("CS_SHORT_NEEDS_CONTENT", "1") == "1",
+    # content evidence may only fire on user-centric queries — questions about
+    # what the user has/uses/decided. world/activity queries ('best wood-fired
+    # oven techniques') probing for facts that exist anywhere must stay empty.
+    "user_centric_only": os.environ.get("CS_USER_CENTRIC", "1") == "1",
+    # composition cluster: distinctive len>=6 term shared by >= this many
+    # events is a candidate collection noun
+    "comp_min_events": int(os.environ.get("CS_COMP_MIN_EVENTS", "3")),
+    # need at least this many distinct cluster terms with disjoint holders
+    "comp_min_terms": int(os.environ.get("CS_COMP_MIN_TERMS", "2")),
+    # holder-set overlap ratio ceiling: identical holders = shared topic
+    # vocabulary, not a composition
+    "comp_overlap_max": float(os.environ.get("CS_COMP_OVERLAP_MAX", "0.0")),
+    # flat evidence points for collection members
+    "comp_pts": float(os.environ.get("CS_COMP_PTS", "3.0")),
+}
+
+FIRST_PERSON_RE = re.compile(r"\b(user|users|i|me|my|we|our|im|ive)\b", re.I)
+# contextual possession/ownership framing — 'the garden watering', 'the user
+# gig' etc: a definite-noun phrase in a how/what question about the user's
+# own setup, even when no first-person token appears.
+POSSESSIVE_FRAME_RE = re.compile(
+    r"\b(what|how|which|when|where|why|does|do|is|are|was|were)\b.{0,80}\bthe\b",
+    re.I,
+)
+
+
+def user_centric(query):
+    if FIRST_PERSON_RE.search(query or ""):
+        return True
+    return bool(POSSESSIVE_FRAME_RE.search(query or ""))
+
+
+def content_terms(query):
+    seen = set()
+    out = []
+    for t in ws_tokens(query):
+        if len(t) >= 4 and t not in GENERIC_STOP and t not in seen:
+            seen.add(t)
+            out.append(t)
+    return out
+
+
+def alias_piece_set(e):
+    """all whitespace word pieces of canonical_name + aliases (multiword split)."""
+    a = attrs(e)
+    pieces = set()
+    for text in [a.get("canonical_name") or ""] + list(a.get("aliases") or []):
+        for w in re.findall(r"[a-z0-9]+", (text or "").replace("_", " ").lower()):
+            pieces.add(w)
+    return pieces
+
+
+def stem_prefixes(word, min_len=4):
+    # cheap plural/tense stem variants for content matching
+    outs = {word}
+    if word.endswith("s") and len(word) > min_len:
+        outs.add(word[:-1])
+    if word.endswith("es") and len(word) > min_len + 1:
+        outs.add(word[:-2])
+    if word.endswith("ing") and len(word) > min_len + 2:
+        outs.add(word[:-3])
+        outs.add(word[:-3] + "e")
+    if word.endswith("ed") and len(word) > min_len + 1:
+        outs.add(word[:-2])
+        outs.add(word[:-2] + "e")
+    return outs
+
+
+def stem_match(qword, cword):
+    """shared-stem match: equal, or one is a prefix of the other down to a
+    stem of length >= max(4, len(shorter)-2). 'automates'~'automation',
+    'watering'~'water', 'controlled'~'controls'; but NOT 'rest'~'resting'
+    when only 4 chars shared and the words diverge in meaning class —
+    the stem is capped so very short tokens can't match by prefix."""
+    if qword == cword:
+        return True
+    a, b = (qword, cword) if len(qword) <= len(cword) else (cword, qword)
+    if len(a) < 5:
+        return False
+    # longest common prefix
+    n = 0
+    for x, y in zip(a, b):
+        if x != y:
+            break
+        n += 1
+    # require the common prefix to cover most of the shorter word
+    return n >= len(a) - 2 and n >= 4
+
+
+def content_has(content_words, term):
+    if term in content_words:
+        return True
+    for v in stem_prefixes(term):
+        if v in content_words:
+            return True
+    for w in content_words:
+        if stem_match(term, w):
+            return True
+    return False
+
+
+def _content_match_df(events, user, qscope, ct):
+    """document frequency of each content term across eligible fact events."""
+    docs = {}
+    for e in events:
+        if not eligible(e, user, qscope):
+            continue
+        words = set(re.findall(r"[a-z0-9]+", (e.get("content") or "").lower()))
+        docs[e.get("id")] = (e, words)
+    df = {t: 0 for t in ct}
+    for eid, (e, words) in docs.items():
+        for t in ct:
+            if content_has(words, t):
+                df[t] += 1
+    return docs, df
+
+
+def composition_cluster(events, user, qscope, query, ct):
+    """composition-collection detection. overview questions gold-label every
+    member of the asked collection. the collection noun appears across many
+    member events' content — detect it as a distinctive len>=6 term shared
+    by >=3 events, corroborated by a second distinctive term with a DISJOINT
+    holder set (members describe their own piece; topic-vocabulary traps like
+    'watering'+'water' sit on the SAME events and are rejected)."""
+    cfg = CONTENT_CFG
+    if len(ct) < 2:
+        return set()
+    docs, _df = _content_match_df(events, user, qscope, ct)
+    # only canonical/alias-bearing fact events participate
+    fact_ids = []
+    for eid, (e, words) in docs.items():
+        canon, alias = index_of(e)
+        if canon or alias:
+            fact_ids.append(eid)
+    dist_holders = {}
+    for t in ct:
+        if len(t) < 6:
+            continue
+        hs = [eid for eid in fact_ids if content_has(docs[eid][1], t)]
+        dist_holders[t] = hs
+    cluster_terms = [t for t, hs in dist_holders.items() if len(hs) >= cfg["comp_min_events"]]
+    if len(cluster_terms) < cfg["comp_min_terms"]:
+        return set()
+    sets = [set(dist_holders[t]) for t in cluster_terms]
+    union = set().union(*sets)
+    inter = sets[0]
+    for s in sets[1:]:
+        inter = inter & s
+    ratio = len(inter) / max(1, len(union))
+    if ratio > cfg["comp_overlap_max"]:
+        return set()
+    comp_events = set()
+    for t in cluster_terms:
+        comp_events.update(dist_holders[t])
+    return comp_events
+
+
+def content_score_events_superseded(events, user, qscope, query):
+    """content-lane evidence for SUPERSEDED events (normally ineligible) so a
+    dead chain link can promote its successor. same gate, but evaluated on
+    superseded facts owned by the user."""
+    cfg = CONTENT_CFG
+    if cfg["user_centric_only"] and not user_centric(query):
+        return {}
+    ct = content_terms(query)
+    qshort = [
+        t for t in dict.fromkeys(ws_tokens(query))
+        if 2 <= len(t) < cfg["term_min_len"] and t not in GENERIC_STOP
+    ]
+    if not ct and not qshort:
+        return {}
+    # df uses the eligible corpus (same as the main lane)
+    _docs, term_df = _content_match_df(events, user, qscope, ct)
+    out = {}
+    for e in events:
+        a = attrs(e)
+        if e.get("owner") != user:
+            continue
+        if not a.get("superseded_by"):
+            continue
+        canon, alias = index_of(e)
+        if not canon and not alias:
+            continue
+        words = set(re.findall(r"[a-z0-9]+", (e.get("content") or "").lower()))
+        score = 0.0
+        detail = {}
+        hits = [t for t in ct if content_has(words, t)]
+        if len(hits) >= 2:
+            score += cfg["term_pts"] * len(hits)
+            detail["multi"] = list(hits)
+        if cfg["short_piece_pts"] > 0 and qshort:
+            pieces = alias_piece_set(e)
+            short_hits = []
+            for t in qshort:
+                in_pieces = t in pieces
+                found = t in words
+                if not found and len(t) >= 3:
+                    for w in words:
+                        if w.startswith(t) and len(w) - len(t) <= 2:
+                            found = True
+                            break
+                if in_pieces and cfg["short_needs_content"] and not found:
+                    continue
+                if not in_pieces and not found:
+                    continue
+                short_hits.append(t)
+            if short_hits and (score > 0 or len(short_hits) >= 2):
+                score += cfg["short_piece_pts"] * len(short_hits)
+                detail["short"] = short_hits
+        if score >= cfg["min_score"]:
+            out[e.get("id")] = (score, detail)
+    return out
+
+
+def content_score_events(events, user, qscope, query):
+    """Return {eid: (score, detail)} for eligible fact events, content-lane only."""
+    cfg = CONTENT_CFG
+    if cfg["user_centric_only"] and not user_centric(query):
+        return {}
+    ct = content_terms(query)
+    qshort = [
+        t for t in dict.fromkeys(ws_tokens(query))
+        if 2 <= len(t) < cfg["term_min_len"] and t not in GENERIC_STOP
+    ]
+    if not ct and not qshort:
+        return {}
+
+    docs, term_df = _content_match_df(events, user, qscope, ct)
+
+    # composition collection: flat evidence for members of the asked set
+    comp_events = composition_cluster(events, user, qscope, query, ct)
+
+    out = {}
+    for eid, (e, words) in docs.items():
+        a = attrs(e)
+        canon, alias = index_of(e)
+        if not canon and not alias:
+            continue
+        score = 0.0
+        detail = {}
+        hits = [t for t in ct if content_has(words, t)]
+        hits_rare = [t for t in hits if term_df.get(t, 0) <= cfg["idf_max"]]
+        # multi-hit: at least two distinct content-bearing query terms in the
+        # event content. the rare subset scores higher, but common terms still
+        # count — two hits is already a strong coincidence and the user-
+        # centric gate carries the precision load (measured: zero dev/adv
+        # empty cases produce even one 2-hit event).
+        if len(hits) >= 2:
+            score += cfg["term_pts"] * len(hits)
+            detail["multi"] = list(hits)
+        elif len(hits) == 1 and len(hits[0]) >= cfg["distinctive_len"]:
+            score += cfg["distinctive_pts"]
+            detail["distinctive"] = hits[0]
+        # short salient tokens (len<4): match by exact alias piece or content
+        if cfg["short_piece_pts"] > 0 and qshort:
+            pieces = alias_piece_set(e)
+            short_hits = []
+            for t in qshort:
+                in_pieces = t in pieces
+                found = t in words
+                if not found and len(t) >= 3:
+                    for w in words:
+                        if w.startswith(t) and len(w) - len(t) <= 2:
+                            found = True
+                            break
+                if in_pieces and cfg["short_needs_content"] and not found:
+                    continue
+                if not in_pieces and not found:
+                    continue
+                short_hits.append(t)
+            if short_hits and (score > 0 or len(short_hits) >= 2):
+                score += cfg["short_piece_pts"] * len(short_hits)
+                detail["short"] = short_hits
+        # composition membership evidence
+        if eid in comp_events:
+            score += cfg["comp_pts"]
+            detail.setdefault("composition", True)
+        if score >= cfg["min_score"]:
+            out[eid] = (score, detail)
+    return out
+
+
+# ---------------------------------------------------------------------------
 # supersession chain helpers
 # ---------------------------------------------------------------------------
 
@@ -357,18 +663,37 @@ def solve(case):
 
     by_id = {e.get("id"): e for e in events}
 
-    # score eligible events
+    # score eligible events — strict lanes plus the weak content lane
+    content_hits = content_score_events(events, user, qscope, query)
     scored = []
     for e in events:
         if not eligible(e, user, qscope):
             continue
         s = score_event(e, query)
+        ch = content_hits.get(e.get("id"))
+        if ch:
+            s += ch[0]
         if s >= 3.0:
             scored.append((s, e.get("sequence", 0), e))
 
     # supersession forward-chain promotion: a superseded event that matches
-    # the query promotes its terminal active successor (competition gold rule).
+    # the query — strict lanes OR content lane — promotes its terminal active
+    # successor (competition gold rule). content evidence on the dead links of
+    # a chain is how 'what amp does the user gig with' reaches the terminal
+    # Fractal: 'amp'/'gig' live in the superseded entries' prose.
+    def chain_target(e):
+        cur = e
+        seen_chain = set()
+        while cur is not None and cur.get("id") not in seen_chain:
+            seen_chain.add(cur.get("id"))
+            tgt = target_of(attrs(cur).get("superseded_by"))
+            if not tgt or tgt not in by_id:
+                break
+            cur = by_id[tgt]
+        return cur
+
     promoted = []
+    superseded_content = content_score_events_superseded(events, user, qscope, query)
     for e in events:
         a = attrs(e)
         if e.get("owner") != user:
@@ -376,20 +701,15 @@ def solve(case):
         if not a.get("superseded_by"):
             continue
         s = score_event(e, query)
-        if s < 3.0:
+        cs = superseded_content.get(e.get("id"), (0.0,))[0]
+        total = max(s, cs)
+        if total < 3.0:
             continue
-        cur = e
-        seen = set()
-        while cur is not None and cur.get("id") not in seen:
-            seen.add(cur.get("id"))
-            tgt = target_of(attrs(cur).get("superseded_by"))
-            if not tgt or tgt not in by_id:
-                break
-            cur = by_id[tgt]
+        cur = chain_target(e)
         if cur is None or cur.get("id") == e.get("id"):
             continue
         if eligible(cur, user, qscope):
-            promoted.append((s, cur.get("sequence", 0), cur))
+            promoted.append((total, cur.get("sequence", 0), cur))
 
     best = {}
     for s, seq, e in scored + promoted:
